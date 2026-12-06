@@ -1,3 +1,53 @@
+# kingavatar's personal RustDesk fork
+
+> **Personal-use fork, not an official RustDesk release.** No support, no telemetry, no cloud dependency. Use it only on devices you own or are explicitly authorized to access. The upstream RustDesk license and disclaimers still apply.
+
+I maintain this fork for my own Windows/macOS LAN and VPN use. It is intentionally narrower than upstream RustDesk: no public infrastructure by default, no ID-server requirement, and a strict CNSA 2.0 direct mode.
+
+## What changed in this fork
+
+- **LAN/VPN first.** Direct IP access is the default; the built-in public rendezvous, API, update, NAT/STUN and WebRTC endpoints are removed or disabled. The ID-server red light is gone.
+- **Hybrid PQC (v2).** ML-KEM-1024 + X25519 key exchange, ML-DSA-87 + Ed25519 peer identities, and a pre-shared pairing key mixed into the session keys.
+- **Strict CNSA 2.0 direct mode (v3).** ML-KEM-1024 only, ML-DSA-87 only, AES-256-GCM, HKDF-SHA-384, SHA-384 transcripts, PBKDF2-HMAC-SHA-512 password verifiers, SHA-384 login challenges, frame/byte-bound rekey, encrypted key confirmation, and ML-DSA pinning.
+- **Fail closed in strict mode.** Direct IP only; ID/relay/rendezvous, WebRTC, updates, SHA-1 TOTP, the SHA-256 trusted-device token, and port forwarding are disabled. NAT/STUN/IPv6 probes are not started.
+- **No server-mediated path required.** Use a VPN for reachability and connect by direct IP; the RustDesk session is end-to-end encrypted above the VPN.
+- **Native UI plan.** `NATIVE_UI_PLAN.md` on the `native-shell` branch plans WinUI 3 (Windows) and SwiftUI (macOS) for the home/settings screens; Flutter would remain only for the remote session window. No native UI code is merged yet.
+- **Biometric trusted devices/2FA are not migrated yet.** They are disabled in strict mode; use the password. The current trusted-device feature is a SHA-256 token, not a Touch ID/passkey login. The planned path is a Touch ID-gated Secure Enclave ML-DSA-87 credential on macOS 26+ and a Windows Hello-gated ML-DSA-87 credential on Windows; a standard P-256/Ed25519 passkey is not CNSA. See `NATIVE_UI_PLAN.md` §8.1 on `native-shell`.
+- **FIPS caveat.** The strict path is CNSA 2.0 algorithm-aligned, not FIPS 140-3 validated. A certified deployment needs a validated crypto module.
+
+## Why this is better for my use
+
+For a private LAN/VPN, this fork has a much smaller attack surface than the default cloud-connected setup: no public rendezvous/API/update dependency, no telemetry, direct peer-to-peer traffic, and PQ/hybrid cryptography on the session path. It is not a claim that it is better for every RustDesk user; it is tailored to my own devices and network.
+
+## Branches
+
+- `cnsa2-direct` — strict CNSA direct implementation and build/test instructions (build this branch).
+- `native-shell` — WinUI 3 + SwiftUI native-shell plan and biometric trusted-device plan; no native UI code yet.
+- `lan-only-pq` — earlier LAN/offline + hybrid PQC baseline.
+
+## Build and test
+
+```bash
+cargo test -p hbb_common --lib
+cargo check --lib --tests
+# After installing the native opus/vpx/yuv/aom libraries:
+cargo test --lib test_cnsa_v3_direct_handshake
+```
+
+Build the full desktop app with the usual Flutter/rustdesk toolchain from the upstream instructions below.
+
+## Enabling strict mode
+
+1. Build and install the same `cnsa2-direct` build on both devices.
+2. In Settings → Network, enable **Direct IP access** and **CNSA 2.0 direct mode**.
+3. Generate a pairing key on one device and apply the exact same base64 32-byte key on the other.
+4. Reset the RustDesk password once when moving to strict mode; legacy SHA-256 password verifiers are rejected.
+5. Connect by direct IP over the LAN/VPN. ID-based connections, relay, WebRTC, updates, 2FA, trusted devices, and port forwarding are unavailable in strict mode.
+
+---
+
+## Upstream RustDesk README
+
 <p align="center">
   <img src="res/logo-header.svg" alt="RustDesk - Your remote desktop"><br>
   <a href="#raw-steps-to-build">Build</a> •

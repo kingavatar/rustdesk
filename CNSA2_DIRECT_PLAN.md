@@ -123,6 +123,20 @@ Add a build/runtime mode (`--features cnsa` and/or `cnsa-mode=Y`):
 - Hide the ID/relay/API settings in the UI; show "CNSA 2.0 direct", pairing fingerprint, and the direct IP/port.
 - Fail closed if any non-compliant transport or option is requested.
 
+### 6.1 Biometric trusted devices and 2FA
+
+The strict build disables trusted devices and 2FA and falls back to the password. The current trusted-device feature is a 32-byte SHA-256 token ("remember this device"), not a WebAuthn/passkey credential; the "Fingerprint" in the UI is the peer public-key fingerprint, not Touch ID. There is no passkey/biometric login in the current app.
+
+The planned native credential is an ML-DSA-87 device key with a SHA-384 challenge:
+
+- macOS 26+: CryptoKit `SecureEnclave.MLDSA87.PrivateKey` with Touch ID access control; hardware-backed ML-DSA-87.
+- Older macOS: Keychain-stored ML-DSA-87 key gated by Touch ID.
+- Windows: ML-DSA-87 key wrapped by DPAPI/CNG and gated by Windows Hello; hardware-backed ML-DSA via TPM/Windows Hello is not generally available yet.
+- 2FA: TOTP-HMAC-SHA-512 (re-enrollment) or the same ML-DSA device approval; TOTP-SHA-1 stays disabled.
+- A standard passkey is not CNSA (normally P-256/Ed25519). ML-DSA passkeys exist but native macOS/Windows passkey creation support is not mainstream yet.
+
+Blockers: trusted-device protocol redesign, macOS 26+/CryptoKit interop, Windows hardware ML-DSA availability, FIPS 140-3 validation, and enrollment/revocation UI. See `NATIVE_UI_PLAN.md` §8.1 on the `native-shell` branch. Keep the password fallback until this lands.
+
 ## 7. Work breakdown
 
 | ID | Task | Owner | Acceptance |
