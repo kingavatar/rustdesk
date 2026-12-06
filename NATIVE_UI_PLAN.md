@@ -199,6 +199,21 @@ Tests: JSON fixtures, error mapping, view-model transitions. No UI snapshots req
 - `set_options` calls the existing option sync path, so the running service receives changes. If the service is not running, the bridge reports `service_running: false`; the UI shows “start the service to apply”.
 - No crypto changes in this plan. The native shell only reads/writes the pairing key and direct-access options.
 
+## 8.1 Biometric trusted devices and 2FA (CNSA mode)
+
+Current strict build: trusted devices and 2FA are **disabled**, so the fallback is the password. The current trusted-device feature is a 32-byte SHA-256 token ("remember this device"), not a WebAuthn/passkey credential. The "Fingerprint" shown in the RustDesk UI is the peer public-key fingerprint, not Touch ID. There is no passkey/biometric login in the current app.
+
+Planned credential, when the native shell owns settings/authentication:
+
+- Replace the token protocol with an **ML-DSA-87 device credential**: the server stores the device's public key, sends a SHA-384 challenge, and verifies the ML-DSA-87 signature; keep expiry/revocation.
+- **macOS 26+**: CryptoKit `SecureEnclave.MLDSA87.PrivateKey` with Touch ID access control. This gives a hardware-backed ML-DSA-87 key and keeps the fingerprint UX. Older macOS falls back to a Keychain-stored ML-DSA-87 key gated by Touch ID.
+- **Windows**: an ML-DSA-87 key wrapped by DPAPI/CNG and gated by Windows Hello. Hardware-backed ML-DSA via TPM/Pluto/Windows Hello is not generally available yet; Windows Hello/passkey PQ support is on Microsoft's roadmap.
+- **2FA**: TOTP-HMAC-SHA-512 (re-enrollment required) or the same ML-DSA device approval. TOTP-SHA-1 is not used in CNSA mode.
+- **Do not use a standard passkey as the proof**: platform passkeys are normally P-256/Ed25519, not CNSA. ML-DSA passkeys exist (1Password, webauthn.io, CTAP/RFC 9964), but native macOS/Windows passkey creation support is not mainstream yet. A Secure Enclave/Hello-gated ML-DSA key is the practical native path.
+- **Blockers**: trusted-device protocol redesign (token to public-key credential), macOS 26+ and Swift/CryptoKit interop, Windows hardware-backed ML-DSA availability, FIPS 140-3 validation of the ML-DSA module/keystore, and enrollment/revocation UI. The fingerprint is a local unlock factor; it does not produce the ML-DSA signature itself.
+
+This is a native-shell task, not a gate flip in the strict build. Keep password fallback until it lands.
+
 ## 9. PQC current state (prerequisite)
 
 The PQC work is on `lan-only-pq` and is included in `native-shell`’s base:
@@ -276,6 +291,9 @@ Phase D — packaging/rollout (reviewer):
 | D2 | Default entry points / shortcuts; Flutter fallback | manual on Win/mac |
 | D3 | Resource measurement (idle/home) | targets below |
 | D4 | Regression pass for pairing/direct/PQC | both OSes |
+| D5 | macOS Touch ID + Secure Enclave ML-DSA-87 device credential | macOS 26+; `xcodebuild` + manual |
+| D6 | Windows Hello-gated ML-DSA-87 device credential | Windows 11; `dotnet build` + manual |
+| D7 | Trusted-device v2 protocol + 2FA SHA-512/ML-DSA approval | protocol tests + both OSes |
 
 ## 12. Verification targets
 
