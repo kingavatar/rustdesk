@@ -436,6 +436,12 @@ impl Client {
         if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {
             bail!("Incoming only mode");
         }
+        if crate::cnsa_direct::cnsa_mode()
+            && !hbb_common::is_ip_str(peer)
+            && !hbb_common::is_domain_port_str(peer)
+        {
+            bail!("CNSA mode supports direct IP connections only");
+        }
         // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
             let mut conn =
@@ -1669,6 +1675,9 @@ impl Client {
         if pairing_key.is_empty() && key.is_empty() {
             bail!("Direct IP requires a pairing key or the peer's configured key; set the same pairing key on both devices");
         }
+        if crate::cnsa_direct::cnsa_mode() {
+            return crate::cnsa_direct::client_handshake(peer, &pairing_key, conn).await;
+        }
         const TRUSTED_PEERS: &str = "direct-trusted-peers";
         let bytes = match timeout(READ_TIMEOUT, conn.next()).await? {
             Some(res) => res?,
@@ -1758,6 +1767,7 @@ impl Client {
                 } else {
                     None
                 },
+                cnsa_transcript: None,
             },
         )?;
         Ok(())
@@ -1872,6 +1882,7 @@ impl Client {
                                         } else {
                                             None
                                         },
+                                        cnsa_transcript: None,
                                     },
                                 )?;
                             } else {
@@ -6083,6 +6094,7 @@ mod kx_tests {
                 } else {
                     None
                 },
+                cnsa_transcript: None,
             };
             if t.picked == 0 {
                 s.set_key(key);
@@ -6176,6 +6188,7 @@ mod kx_tests {
                     } else {
                         None
                     },
+                    cnsa_transcript: None,
                 },
             )
             .unwrap();
@@ -6193,6 +6206,33 @@ mod kx_tests {
         conn.send(&test_delay(1)).await.unwrap();
         let decrypted = matches!(conn.next().await, Some(Ok(b)) if delay_in(&b) == Some(2));
         assert!(decrypted && rx.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_cnsa_v3_direct_handshake() {
+        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
+            .await
+            .unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let pairing_key = "strict-cnsa-test-pairing-key";
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, addr) = listener.accept().await.unwrap();
+            let mut s = Stream::Tcp(FramedStream::from(stream, addr));
+            crate::cnsa_direct::server_handshake_with_key(&mut s, pairing_key)
+                .await
+                .unwrap();
+            s.send(&test_delay(2)).await.unwrap();
+            tx.send(()).ok();
+        });
+        let mut conn = connect_tcp(host, 3000).await.unwrap();
+        crate::cnsa_direct::client_handshake("127.0.0.1", pairing_key, &mut conn)
+            .await
+            .unwrap();
+        assert!(conn.is_secured());
+        let msg = conn.next().await.unwrap().unwrap();
+        assert_eq!(delay_in(&msg), Some(2));
+        rx.await.unwrap();
     }
 
     #[tokio::test]

@@ -2411,6 +2411,7 @@ async fn key_exchange(conn: &mut Stream, key: &str, log_on_success: bool) -> Res
                                 picked,
                                 kem_shared: kem_shared.as_ref().map(|s| s.as_slice()),
                                 pairing_key: None,
+                                cnsa_transcript: None,
                             },
                         )?;
                         if log_on_success {
@@ -3581,6 +3582,7 @@ mod tests {
                                 picked: ex.version,
                                 kem_shared: kem_shared.as_ref().map(|s| s.as_slice()),
                                 pairing_key: None,
+                                cnsa_transcript: None,
                             },
                         )
                         .unwrap();

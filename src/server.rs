@@ -263,6 +263,12 @@ pub async fn create_tcp_connection(
 /// Our signed identity goes out and, when `secure`, the controller's reply keys `stream`.
 /// Separate so it can be raced against the connection's eviction.
 async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()> {
+    if crate::cnsa_direct::cnsa_mode() {
+        if !secure {
+            bail!("CNSA mode requires a secure direct handshake");
+        }
+        return crate::cnsa_direct::server_handshake(stream).await;
+    }
     let (sk, pk) = Config::get_key_pair();
     if secure && pk.len() == sign::PUBLICKEYBYTES && sk.len() == sign::SECRETKEYBYTES {
         let mut sk_ = [0u8; sign::SECRETKEYBYTES];
@@ -367,6 +373,7 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                                     } else {
                                         Some(pairing_key.as_bytes())
                                     },
+                                    cnsa_transcript: None,
                                 },
                             )?;
                         } else if pk.asymmetric_value.is_empty() {

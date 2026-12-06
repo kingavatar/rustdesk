@@ -717,6 +717,10 @@ message PublicKey {
   uint32 kx_version = 3;
   // ML-KEM-1024 ciphertext for key exchange version 2; empty for older versions.
   bytes kem_ciphertext = 4;
+  // ML-DSA-87 public key of the controller for strict CNSA v3; empty for older versions.
+  bytes pq_pk = 5;
+  // ML-DSA-87 signature over the v3 transcript; empty for older versions.
+  bytes pq_signature = 6;
 }
 
 message SignedId {

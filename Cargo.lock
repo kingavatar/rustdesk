@@ -3687,6 +3687,7 @@ checksum = "5971ac85611da7067dbfcabef3c70ebb5606018acd9e2a3903a0da507521e0d5"
 name = "hbb_common"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "async-recursion",
  "base64 0.22.1",
@@ -3703,6 +3704,7 @@ dependencies = [
  "flexi_logger",
  "futures",
  "futures-util",
+ "hkdf",
  "httparse",
  "lazy_static",
  "libc",
@@ -3711,6 +3713,7 @@ dependencies = [
  "mac_address",
  "machine-uid",
  "ml-kem",
+ "pbkdf2",
  "percent-encoding",
  "protobuf",
  "protobuf-codegen",
@@ -5958,6 +5961,16 @@ name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
+
+[[package]]
+name = "pbkdf2"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8ed6a7761f76e3b9f92dfb0a60a6a6477c61024b775147ff0973a02653abaf2"
+dependencies = [
+ "digest",
+ "hmac",
+]
 
 [[package]]
 name = "peeking_take_while"

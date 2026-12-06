@@ -1517,6 +1517,8 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
     return [
       _OptionCheckBox(context, 'Enable direct IP access', kOptionDirectServer,
           update: update, enabled: !locked),
+      _OptionCheckBox(context, 'CNSA 2.0 direct mode', kOptionCnsaMode,
+          update: update, enabled: !locked),
       () {
         // Simple temp wrapper for PR check
         tmpWrapper() {
