@@ -1438,6 +1438,10 @@ async fn direct_server(server: ServerPtr) {
                         "Direct identity fingerprint (ML-DSA-87): {}",
                         crate::common::pk_to_fingerprint(Config::get_pq_key_pair().1)
                     );
+                    log::info!(
+                        "Direct Ed25519 identity key: {}",
+                        crate::encode64(Config::get_key_pair().1)
+                    );
                 }
                 Err(err) => {
                     // to-do: pass to ui
