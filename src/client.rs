@@ -45,6 +45,7 @@ use hbb_common::{
     allow_err,
     anyhow::{anyhow, Context},
     bail,
+    cnsa,
     config::{
         self, use_ws, Config, LocalConfig, PeerConfig, PeerInfoSerde, Resolution,
         CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT, RENDEZVOUS_SERVERS,
@@ -54,7 +55,6 @@ use hbb_common::{
     protobuf::{Message as _, MessageField},
     rand,
     rendezvous_proto::*,
-    sha2::{Digest, Sha256},
     socket_client::{connect_tcp, connect_tcp_local, ipv4_to_ipv6, new_direct_udp_for_unverified},
     sodiumoxide::{base64, crypto::sign},
     timeout,
@@ -1676,6 +1676,9 @@ impl Client {
             bail!("Direct IP requires a pairing key or the peer's configured key; set the same pairing key on both devices");
         }
         if crate::cnsa_direct::cnsa_mode() {
+            if !key.is_empty() {
+                bail!("CNSA mode pins the ML-DSA identity; configured peer key is unsupported");
+            }
             return crate::cnsa_direct::client_handshake(peer, &pairing_key, conn).await;
         }
         const TRUSTED_PEERS: &str = "direct-trusted-peers";
@@ -2951,10 +2954,7 @@ impl PasswordSource {
 
     //  Whether the password equals to the connected password
     fn equal(password: &str, connected_password: &[u8], hash: &Hash) -> bool {
-        let mut hasher = Sha256::new();
-        hasher.update(password);
-        hasher.update(&hash.salt);
-        let res = hasher.finalize();
+        let res = config::compute_permanent_password_h1(password, &hash.salt);
         connected_password[..] == res[..]
     }
 }
@@ -4840,11 +4840,8 @@ pub async fn handle_hash(
     // preset password
     if password.is_empty() {
         if !password_preset.is_empty() {
-            let mut hasher = Sha256::new();
-            hasher.update(password_preset);
-            hasher.update(&hash.salt);
-            let res = hasher.finalize();
-            password = res[..].into();
+            password =
+                config::compute_permanent_password_h1(password_preset, &hash.salt).to_vec();
             lc.write().unwrap().password_source = Default::default();
         }
     }
@@ -4853,11 +4850,8 @@ pub async fn handle_hash(
     let shared_password = lc.write().unwrap().shared_password.take();
     if let Some(shared_password) = shared_password {
         if !shared_password.is_empty() {
-            let mut hasher = Sha256::new();
-            hasher.update(shared_password.clone());
-            hasher.update(&hash.salt);
-            let res = hasher.finalize();
-            password = res[..].into();
+            password =
+                config::compute_permanent_password_h1(&shared_password, &hash.salt).to_vec();
             lc.write().unwrap().password_source = PasswordSource::SharedAb(shared_password);
         }
     }
@@ -4876,11 +4870,7 @@ pub async fn handle_hash(
     if password.is_empty() {
         let p = crate::ui_interface::get_builtin_option(keys::OPTION_DEFAULT_CONNECT_PASSWORD);
         if !p.is_empty() {
-            let mut hasher = Sha256::new();
-            hasher.update(p.clone());
-            hasher.update(&hash.salt);
-            let res = hasher.finalize();
-            password = res[..].into();
+            password = config::compute_permanent_password_h1(&p, &hash.salt).to_vec();
             lc.write().unwrap().password_source = PasswordSource::SharedAb(p); // reuse SharedAb here
         }
     }
@@ -4910,10 +4900,9 @@ pub async fn handle_hash(
         }
         Vec::new()
     } else {
-        let mut hasher = Sha256::new();
-        hasher.update(&password);
-        hasher.update(&hash.challenge);
-        hasher.finalize()[..].into()
+        cnsa::challenge_digest(&password, &hash.challenge)
+            .as_slice()
+            .to_vec()
     };
 
     if request_approval {
@@ -5022,18 +5011,14 @@ pub async fn handle_login_from_ui(
         password2
     } else {
         lc.write().unwrap().password_source = Default::default();
-        let mut hasher = Sha256::new();
-        hasher.update(password);
-        hasher.update(&lc.read().unwrap().hash.salt);
-        let res = hasher.finalize();
+        let h1 = config::compute_permanent_password_h1(&password, &lc.read().unwrap().hash.salt);
         lc.write().unwrap().remember = remember;
-        res[..].into()
+        h1.to_vec()
     };
     lc.write().unwrap().password = hash_password.clone();
-    let mut hasher2 = Sha256::new();
-    hasher2.update(&hash_password[..]);
-    hasher2.update(&lc.read().unwrap().hash.challenge);
-    hash_password = hasher2.finalize()[..].to_vec();
+    hash_password = cnsa::challenge_digest(&hash_password, &lc.read().unwrap().hash.challenge)
+        .as_slice()
+        .to_vec();
 
     send_login(
         lc.clone(),
@@ -6214,7 +6199,7 @@ mod kx_tests {
             .await
             .unwrap();
         let host = listener.local_addr().unwrap().to_string();
-        let pairing_key = "strict-cnsa-test-pairing-key";
+        let pairing_key = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             let (stream, addr) = listener.accept().await.unwrap();

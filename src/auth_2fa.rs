@@ -18,6 +18,21 @@ lazy_static::lazy_static! {
 const ISSUER: &str = "RustDesk";
 const TAG_LOGIN: &str = "Connection";
 
+static CNSA_WARNED: std::sync::Once = std::sync::Once::new();
+
+/// TOTP is SHA-1 based and therefore refused in strict CNSA mode.
+fn cnsa_blocks_totp() -> bool {
+    if !crate::cnsa_direct::cnsa_mode() {
+        return false;
+    }
+    CNSA_WARNED.call_once(|| {
+        hbb_common::log::warn!(
+            "CNSA mode: TOTP two-factor authentication is disabled (SHA-1 is not CNSA 2.0 compliant)"
+        )
+    });
+    true
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TOTPInfo {
     pub name: String,
@@ -28,6 +43,9 @@ pub struct TOTPInfo {
 
 impl TOTPInfo {
     fn new_totp(&self) -> ResultType<TOTP> {
+        if cnsa_blocks_totp() {
+            bail!("TOTP two-factor authentication is disabled in CNSA mode");
+        }
         let totp = TOTP::new(
             Algorithm::SHA1,
             self.digits,
@@ -75,6 +93,9 @@ impl TOTPInfo {
 }
 
 pub fn generate2fa() -> String {
+    if cnsa_blocks_totp() {
+        return String::new();
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let id = crate::ipc::get_id();
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -90,6 +111,9 @@ pub fn generate2fa() -> String {
 }
 
 pub fn verify2fa(code: String) -> bool {
+    if cnsa_blocks_totp() {
+        return false;
+    }
     if let Some((info, totp)) = CURRENT_2FA.lock().unwrap().as_ref() {
         if let Ok(res) = totp.check_current(&code) {
             if res {
@@ -107,6 +131,9 @@ pub fn verify2fa(code: String) -> bool {
 }
 
 pub fn get_2fa(raw: Option<String>) -> Option<TOTP> {
+    if cnsa_blocks_totp() {
+        return None;
+    }
     TOTPInfo::from_str(&raw.unwrap_or(Config::get_option("2fa")))
         .map(|x| Some(x))
         .unwrap_or_default()

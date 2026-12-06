@@ -41,6 +41,16 @@ type Message = RendezvousMessage;
 
 const FAST_RETRY_TIMEOUT: u64 = 3_000;
 
+static CNSA_WARNED: std::sync::Once = std::sync::Once::new();
+
+fn cnsa_direct_only_notice() {
+    CNSA_WARNED.call_once(|| {
+        log::warn!(
+            "CNSA mode: ID/rendezvous/relay mediation is disabled; only the direct listener runs"
+        )
+    });
+}
+
 fn connection_meta(
     control_permissions: Option<ControlPermissions>,
     controlled_context: Option<ControlledContext>,
@@ -313,21 +323,30 @@ impl RendezvousMediator {
     }
 
     pub async fn start_all() {
-        crate::test_nat_type();
+        // Strict CNSA mode is direct-only: no STUN/NAT probing, ID server,
+        // rendezvous, relay, hbbs/account sync, or update scheduler.
+        let cnsa = crate::cnsa_direct::cnsa_mode();
+        if cnsa {
+            cnsa_direct_only_notice();
+        } else {
+            crate::test_nat_type();
+        }
         if config::is_outgoing_only() {
             loop {
                 sleep(1.).await;
             }
         }
-        crate::hbbs_http::sync::start();
+        if !cnsa {
+            crate::hbbs_http::sync::start();
+        }
         #[cfg(target_os = "windows")]
-        if crate::platform::is_installed() && crate::is_server() {
+        if !cnsa && crate::platform::is_installed() && crate::is_server() {
             // The scheduler starts but returns without contacting any update service.
             crate::updater::start_auto_update();
         }
         check_zombie();
         let server = new_server();
-        if config::option2bool("stop-service", &Config::get_option("stop-service")) {
+        if !cnsa && config::option2bool("stop-service", &Config::get_option("stop-service")) {
             crate::test_rendezvous_server();
         }
         let server_cloned = server.clone();
@@ -345,6 +364,13 @@ impl RendezvousMediator {
         }
         scrap::codec::test_av1();
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
+        if cnsa {
+            // The direct listener spawned above is the only accepted reachability
+            // path; never register with an ID/rendezvous/relay server.
+            loop {
+                sleep(1.).await;
+            }
+        }
         loop {
             let timeout = Arc::new(RwLock::new(CONNECT_TIMEOUT));
             let conn_start_time = Instant::now();

@@ -11,8 +11,10 @@ fn main() {
         eprintln!("Global initialization failed.");
         return;
     }
-    common::test_rendezvous_server();
-    common::test_nat_type();
+    if common::network_probes_enabled() {
+        common::test_rendezvous_server();
+        common::test_nat_type();
+    }
     common::global_clean();
 }
 

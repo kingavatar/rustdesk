@@ -28,9 +28,11 @@ use cidr_utils::cidr::IpCidr;
 #[cfg(target_os = "android")]
 use hbb_common::protobuf::EnumOrUnknown;
 use hbb_common::{
+    cnsa,
     config::{
         self, decode_permanent_password_h1_from_storage, decode_preset_password_h1_from_storage,
         local_permanent_password_storage_is_usable_for_auth,
+        permanent_password_storage_uses_cnsa_h1,
         preset_permanent_password_storage_is_usable_for_auth, Config,
     },
     futures::{SinkExt, StreamExt},
@@ -1883,6 +1885,19 @@ impl Connection<'_> {
         let Some(login_request::Union::PortForward(pf)) = self.lr.union.as_ref() else {
             return true;
         };
+        if crate::cnsa_direct::cnsa_mode() {
+            // Raw port-forward streams bypass the negotiated AEAD, so they must not be
+            // reachable while strict CNSA mode is active.
+            log::error!(
+                "CNSA mode: refusing port forwarding because it bypasses AEAD (ip={})",
+                self.ip
+            );
+            self.send_login_error_before_close(
+                "Port forwarding is disabled in CNSA mode".to_owned(),
+            )
+            .await;
+            return false;
+        }
         if pf.multiplex {
             crate::port_forward_mux::cap_packet_size(self.stream);
             // `inner.tx` is set for the connection's whole life; `None` here is
@@ -2648,14 +2663,12 @@ impl Connection<'_> {
     }
 
     fn verify_h1(&self, h1: &[u8]) -> bool {
-        let mut hasher2 = Sha256::new();
-        hasher2.update(h1);
-        hasher2.update(self.hash.challenge.as_bytes());
+        let digest = cnsa::challenge_digest(h1, &self.hash.challenge);
         // A normal `==` on slices may short-circuit on the first mismatch, which can leak how many leading
         // bytes matched via timing. In typical remote scenarios this is difficult to exploit due to network
         // jitter, changing challenges, and login attempt throttling, but a constant-time comparison here is
         // low-cost defensive programming.
-        constant_time_eq(&hasher2.finalize()[..], &self.lr.password[..])
+        constant_time_eq(digest.as_slice(), &self.lr.password[..])
     }
 
     fn validate_password_plain(&self, password: &str) -> bool {
@@ -2663,11 +2676,8 @@ impl Connection<'_> {
             return false;
         }
 
-        let mut hasher = Sha256::new();
-        hasher.update(password.as_bytes());
-        hasher.update(self.hash.salt.as_bytes());
-        let h1_plain = hasher.finalize();
-        self.verify_h1(&h1_plain[..])
+        let h1 = config::compute_permanent_password_h1(password, &self.hash.salt);
+        self.verify_h1(&h1[..])
     }
 
     fn validate_password_storage(&self, storage: &str) -> bool {
@@ -2678,6 +2688,13 @@ impl Connection<'_> {
         // Use strict decode success to detect hashed storage.
         // If decode fails, treat as legacy plaintext storage for compatibility.
         if let Some(h1) = decode_permanent_password_h1_from_storage(storage) {
+            if cnsa::strict_mode() && !permanent_password_storage_uses_cnsa_h1(storage) {
+                log::error!(
+                    "CNSA mode: stored permanent password verifier is legacy SHA-256; \
+                     a password reset is required"
+                );
+                return false;
+            }
             return self.verify_h1(&h1[..]);
         }
 
@@ -2692,6 +2709,13 @@ impl Connection<'_> {
         let Some(h1) = decode_preset_password_h1_from_storage(storage) else {
             return false;
         };
+        if cnsa::strict_mode() && !permanent_password_storage_uses_cnsa_h1(storage) {
+            log::error!(
+                "CNSA mode: preset password verifier is legacy SHA-256; \
+                 regenerate the preset password and salt"
+            );
+            return false;
+        }
         self.verify_h1(&h1[..])
     }
 

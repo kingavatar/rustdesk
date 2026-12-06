@@ -171,6 +171,26 @@ pub fn is_lan_only() -> bool {
     Config::get_rendezvous_servers().is_empty()
 }
 
+static CNSA_PROBE_WARNED: std::sync::Once = std::sync::Once::new();
+
+/// Startup/session network probes (rendezvous, NAT, STUN, IPv6 discovery) are
+/// refused in strict CNSA mode, which is direct-only.
+pub fn network_probes_enabled() -> bool {
+    if !crate::cnsa_direct::cnsa_mode() {
+        return true;
+    }
+    CNSA_PROBE_WARNED.call_once(|| {
+        log::warn!(
+            "CNSA mode: rendezvous/NAT/STUN/IPv6 network probes are disabled; direct connections only"
+        )
+    });
+    false
+}
+
+fn cnsa_blocks_probes() -> bool {
+    !network_probes_enabled()
+}
+
 pub fn global_clean() {}
 
 #[inline]
@@ -732,6 +752,9 @@ impl Drop for CheckTestNatType {
 }
 
 pub fn test_nat_type() {
+    if cnsa_blocks_probes() {
+        return;
+    }
     // NAT/STUN probing is only meaningful with a rendezvous server, and the defaults are
     // public STUN hosts. A LAN-only build must not contact them.
     if is_lan_only() {
@@ -780,6 +803,9 @@ pub fn test_nat_type() {
 
 #[tokio::main(flavor = "current_thread")]
 async fn test_nat_type_() -> ResultType<bool> {
+    if cnsa_blocks_probes() {
+        bail!("NAT/rendezvous probing is disabled in CNSA mode");
+    }
     log::info!("Testing nat ...");
     let start = std::time::Instant::now();
     let server1 = Config::get_rendezvous_server();
@@ -890,6 +916,9 @@ pub async fn get_nat_type(ms_timeout: u64) -> i32 {
 // used for client to test which server is faster in case stop-servic=Y
 #[tokio::main(flavor = "current_thread")]
 async fn test_rendezvous_server_() {
+    if cnsa_blocks_probes() {
+        return;
+    }
     let servers = Config::get_rendezvous_servers();
     if servers.len() <= 1 {
         return;
@@ -917,10 +946,16 @@ async fn test_rendezvous_server_() {
 }
 
 pub fn test_rendezvous_server() {
+    if cnsa_blocks_probes() {
+        return;
+    }
     std::thread::spawn(test_rendezvous_server_);
 }
 
 pub fn refresh_rendezvous_server() {
+    if cnsa_blocks_probes() {
+        return;
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     test_rendezvous_server();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2845,6 +2880,9 @@ pub fn get_kcp_cc_enabled() -> bool {
 
 // this crate https://github.com/yoshd/stun-client supports nat type
 async fn stun_ipv6_test(stun_server: String) -> ResultType<(SocketAddr, String)> {
+    if cnsa_blocks_probes() {
+        bail!("STUN probing is disabled in CNSA mode");
+    }
     use stunclient::StunClient;
     let local_addr = SocketAddr::from(([0u16; 8], 0)); // [::]:0
     let socket = UdpSocket::bind(&local_addr).await?;
@@ -2890,6 +2928,9 @@ async fn test_bind_ipv6() -> ResultType<SocketAddr> {
 }
 
 pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
+    if cnsa_blocks_probes() {
+        return None;
+    }
     {
         // One look and one claim of the minute, under one lock: two connections arriving
         // together would otherwise both find it over and both probe.
@@ -3098,6 +3139,9 @@ pub async fn punch_udp(
 }
 
 fn test_ipv6_sync() {
+    if cnsa_blocks_probes() {
+        return;
+    }
     #[tokio::main(flavor = "current_thread")]
     async fn func() {
         if let Some(job) = test_ipv6().await {
@@ -3108,6 +3152,9 @@ fn test_ipv6_sync() {
 }
 
 pub async fn get_ipv6_socket() -> Option<(Arc<UdpSocket>, bytes::Bytes)> {
+    if cnsa_blocks_probes() {
+        return None;
+    }
     let Some(addr) = PUBLIC_IPV6_ADDR.lock().unwrap().0 else {
         return None;
     };

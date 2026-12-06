@@ -46,6 +46,10 @@ pub struct Attempt {
 pub async fn begin(
     proof: LoginProof,
 ) -> ResultType<Option<(Option<Attempt>, bool, totp_rs::TOTP)>> {
+    if super::cnsa_blocks_trusted_devices() {
+        // Fall back to the normal password path without trusted-device state.
+        return Ok(None);
+    }
     let verifier = token_verifier(&proof.token);
     let legacy = proof.legacy;
     let supports_v2 = proof.supports_v2;

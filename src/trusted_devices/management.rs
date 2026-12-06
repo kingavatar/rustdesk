@@ -11,6 +11,9 @@ struct ListedDevice<'a> {
 }
 
 pub fn devices() -> ResultType<String> {
+    if super::cnsa_blocks_trusted_devices() {
+        bail!("Trusted devices are unsupported in CNSA mode");
+    }
     let storage = storage()?;
     if !storage.exists()? {
         return Ok(serde_json::json!({ "devices": [] }).to_string());
@@ -32,6 +35,9 @@ pub fn devices() -> ResultType<String> {
 }
 
 pub fn remove(record_ids: &[[u8; TOKEN_BYTES]]) -> ResultType<()> {
+    if super::cnsa_blocks_trusted_devices() {
+        bail!("Trusted devices are unsupported in CNSA mode");
+    }
     let storage = storage()?;
     let mut grants = storage.read()?;
     let previous = grants.records.len();
@@ -45,6 +51,9 @@ pub fn remove(record_ids: &[[u8; TOKEN_BYTES]]) -> ResultType<()> {
 }
 
 pub fn renew(record_ids: &[[u8; TOKEN_BYTES]]) -> ResultType<()> {
+    if super::cnsa_blocks_trusted_devices() {
+        bail!("Trusted devices are unsupported in CNSA mode");
+    }
     if record_ids.is_empty() {
         bail!("Select at least one trusted device");
     }

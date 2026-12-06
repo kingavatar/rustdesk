@@ -2,18 +2,21 @@ mod artifact;
 mod download;
 
 use crate::common::do_check_software_update;
+use crate::update_metadata::{UpdateArtifactQuery, VerifiedUpdateArtifact};
 use artifact::verified_update_artifact_from_release_page_url;
 pub(crate) use artifact::{current_update_arch, current_update_format, current_update_platform};
-pub use artifact::{
-    current_update_artifact_query, get_update_download_file_from_url,
-    verified_update_artifact_for_download_url, verified_update_artifact_for_release_page_url,
+pub use artifact::current_update_artifact_query;
+use artifact::{
+    get_update_download_file_from_url as artifact_download_file_from_url,
+    verified_update_artifact_for_download_url as artifact_for_download_url,
+    verified_update_artifact_for_release_page_url as artifact_for_release_page_url,
 };
 use base::config::keys;
 use download::ensure_verified_update_artifact;
 pub(crate) use download::remove_update_file;
 use hbb_common::{bail, config, log, ResultType};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc::{channel, Receiver, Sender},
@@ -22,8 +25,45 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(target_os = "windows")]
-use std::path::PathBuf;
+static CNSA_WARNED: std::sync::Once = std::sync::Once::new();
+
+/// Automatic updates authenticate with a non-CNSA signature suite, so strict
+/// CNSA mode runs offline and refuses both checks and downloads.
+fn cnsa_blocks_updates() -> bool {
+    if !crate::cnsa_direct::cnsa_mode() {
+        return false;
+    }
+    CNSA_WARNED.call_once(|| {
+        log::warn!("CNSA mode: update checks and downloads are disabled (no CNSA 2.0 update signature path)")
+    });
+    true
+}
+
+pub fn verified_update_artifact_for_release_page_url(
+    release_page_url: &str,
+    query: UpdateArtifactQuery<'_>,
+) -> ResultType<VerifiedUpdateArtifact> {
+    if cnsa_blocks_updates() {
+        bail!("Updates are disabled in CNSA mode");
+    }
+    artifact_for_release_page_url(release_page_url, query)
+}
+
+pub fn verified_update_artifact_for_download_url(
+    download_url: &str,
+) -> ResultType<VerifiedUpdateArtifact> {
+    if cnsa_blocks_updates() {
+        bail!("Updates are disabled in CNSA mode");
+    }
+    artifact_for_download_url(download_url)
+}
+
+pub fn get_update_download_file_from_url(url: &str) -> Option<PathBuf> {
+    if cnsa_blocks_updates() {
+        return None;
+    }
+    artifact_download_file_from_url(url)
+}
 
 #[cfg(target_os = "macos")]
 use std::os::{
@@ -99,11 +139,17 @@ pub fn update_controlling_session_count(count: usize) {
 
 #[allow(dead_code)]
 pub fn start_auto_update() {
+    if cnsa_blocks_updates() {
+        return;
+    }
     let _sender = TX_MSG.lock().unwrap();
 }
 
 #[allow(dead_code)]
 pub fn manually_check_update() -> ResultType<()> {
+    if cnsa_blocks_updates() {
+        bail!("Updates are disabled in CNSA mode");
+    }
     let sender = TX_MSG.lock().unwrap();
     sender.send(UpdateMsg::CheckUpdate)?;
     Ok(())
@@ -190,6 +236,9 @@ fn start_auto_update_check_(_rx_msg: Receiver<UpdateMsg>) {
 }
 
 fn check_update(manually: bool) -> ResultType<()> {
+    if cnsa_blocks_updates() {
+        bail!("Updates are disabled in CNSA mode");
+    }
     // On macOS, auto-update is handled by check_update_as_root() in the service process.
     // The shared check_update() path is only used for manual update checks from the GUI.
     #[cfg(target_os = "macos")]
@@ -476,6 +525,9 @@ fn wait_for_failed_update_retry() {
 #[cfg(target_os = "macos")]
 #[allow(unreachable_code)]
 pub fn start_auto_update_macos() {
+    if cnsa_blocks_updates() {
+        return;
+    }
     // LAN/offline build: no update checks or downloads.
     return;
     let spawn_result = std::thread::Builder::new()
@@ -519,6 +571,9 @@ pub fn start_auto_update_macos() {
 
 #[cfg(target_os = "macos")]
 pub fn check_update_as_root() -> ResultType<bool> {
+    if cnsa_blocks_updates() {
+        bail!("Updates are disabled in CNSA mode");
+    }
     let _update_lock = acquire_mac_update_lock()?;
     // Allow-auto-update setting
     if !config::Config::get_bool_option(keys::OPTION_ALLOW_AUTO_UPDATE) {

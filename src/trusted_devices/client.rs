@@ -52,6 +52,10 @@ impl Session {
         secured: bool,
         key: Option<&[u8]>,
     ) -> ResultType<Self> {
+        if super::cnsa_blocks_trusted_devices() {
+            // No credentials: never offer or store a SHA-256 trusted-device token.
+            return Ok(Self::default());
+        }
         if crate::common::is_direct_ip_access(login.get_id()) {
             return Ok(Self {
                 credentials: Some(Credentials::direct_ip(login.get_id())),

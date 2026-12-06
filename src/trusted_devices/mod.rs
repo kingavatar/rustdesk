@@ -25,6 +25,22 @@ use storage::GrantsStorage;
 pub const TOKEN_BYTES: usize = 32;
 pub const MAX_RECORDS: usize = 128;
 
+static CNSA_WARNED: std::sync::Once = std::sync::Once::new();
+
+/// Trusted devices are enrolled and verified with SHA-256 (and historically
+/// Ed25519) credentials, which strict CNSA mode refuses.
+pub(crate) fn cnsa_blocks_trusted_devices() -> bool {
+    if !crate::cnsa_direct::cnsa_mode() {
+        return false;
+    }
+    CNSA_WARNED.call_once(|| {
+        hbb_common::log::warn!(
+            "CNSA mode: trusted-device authentication is disabled (SHA-256/Ed25519 paths are not CNSA 2.0 compliant); use the password"
+        )
+    });
+    true
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct DeviceInfo {
     pub time: i64,
@@ -222,6 +238,9 @@ pub fn clear() -> ResultType<()> {
 }
 
 pub fn initialize() -> ResultType<()> {
+    if cnsa_blocks_trusted_devices() {
+        bail!("Trusted devices are unsupported in CNSA mode");
+    }
     if !Config2::file().try_exists()? {
         return Ok(());
     }

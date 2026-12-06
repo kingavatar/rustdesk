@@ -50,6 +50,9 @@ pub async fn request(request: Request) -> ResultType<Response> {
 }
 
 pub fn handle(request: Request) -> ResultType<Response> {
+    if super::cnsa_blocks_trusted_devices() {
+        bail!("Trusted devices are unsupported in CNSA mode");
+    }
     match request {
         Request::Clear => super::clear()?,
         Request::List => return super::devices().map(Response::Devices),
