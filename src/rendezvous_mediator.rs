@@ -1434,6 +1434,10 @@ async fn direct_server(server: ServerPtr) {
                         "Direct server listening on: {:?}",
                         listener.as_ref().map(|l| l.local_addr())
                     );
+                    log::info!(
+                        "Direct identity fingerprint (ML-DSA-87): {}",
+                        crate::common::pk_to_fingerprint(Config::get_pq_key_pair().1)
+                    );
                 }
                 Err(err) => {
                     // to-do: pass to ui
@@ -1470,7 +1474,7 @@ async fn direct_server(server: ServerPtr) {
                             server,
                             hbb_common::Stream::from(stream, local_addr),
                             addr,
-                            false,
+                            true,
                             ConnectionMeta::default(), // Direct connections don't have server-side user context.
                         )
                         .await

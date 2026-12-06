@@ -2471,21 +2471,42 @@ pub fn get_rs_pk(str_base64: &str) -> Option<sign::PublicKey> {
 }
 
 pub fn decode_id_pk(signed: &[u8], key: &sign::PublicKey) -> ResultType<(String, [u8; 32])> {
-    let (id, pk, _, _, _) = decode_id_pk_dtls(signed, key)?;
-    Ok((id, pk))
-}
-
-/// Like [`decode_id_pk`] but also returns the signed DTLS certificate fingerprint (empty string
-/// for non-WebRTC peers), used to bind a WebRTC DTLS channel to the verified peer identity, the
-/// newest key exchange version the peer speaks (0, the original scheme, for a peer from before
-/// versions), and the ML-KEM-1024 encapsulation key for version 2 (empty otherwise).
-pub fn decode_id_pk_dtls(
-    signed: &[u8],
-    key: &sign::PublicKey,
-) -> ResultType<(String, [u8; 32], String, u32, Vec<u8>)> {
     let res = IdPk::parse_from_bytes(
         &sign::verify(signed, key).map_err(|_| anyhow!("Signature mismatch"))?,
     )?;
+    if let Some(pk) = get_pk(&res.pk) {
+        Ok((res.id, pk))
+    } else {
+        bail!("Wrong their public length");
+    }
+}
+
+/// Verify the Ed25519 half of a `SignedId` and return the `IdPk` payload it covers.
+fn decode_signed_payload(si: &SignedId, key: &sign::PublicKey) -> ResultType<Vec<u8>> {
+    let signed = sign::verify(&si.id, key).map_err(|_| anyhow!("Signature mismatch"))?;
+    if !si.id_pk.is_empty() && si.id_pk.as_ref() != signed.as_slice() {
+        bail!("Signature payload mismatch");
+    }
+    Ok(signed)
+}
+
+/// Like [`decode_id_pk`] but for the peer's `SignedId`, also returning the signed DTLS
+/// certificate fingerprint (empty string for non-WebRTC peers), the newest key exchange version
+/// the peer speaks (0, the original scheme, for a peer from before versions), the ML-KEM-1024
+/// encapsulation key for version 2 (empty otherwise), and the ML-DSA-87 identity key (empty for
+/// peers that only carry Ed25519).
+pub fn decode_id_pk_dtls(
+    si: &SignedId,
+    key: &sign::PublicKey,
+) -> ResultType<(String, [u8; 32], String, u32, Vec<u8>, Vec<u8>)> {
+    let payload = decode_signed_payload(si, key)?;
+    let res = IdPk::parse_from_bytes(&payload)?;
+    if !si.pq_signature.is_empty()
+        && (res.pq_pk.is_empty()
+            || !hbb_common::pq_sig::verify(&res.pq_pk, &payload, &si.pq_signature))
+    {
+        bail!("ML-DSA signature mismatch");
+    }
     if let Some(pk) = get_pk(&res.pk) {
         Ok((
             res.id,
@@ -2493,6 +2514,7 @@ pub fn decode_id_pk_dtls(
             res.dtls_fingerprint,
             res.kx_version,
             res.kem_pk.to_vec(),
+            res.pq_pk.to_vec(),
         ))
     } else {
         bail!("Wrong their public length");
@@ -3698,19 +3720,19 @@ mod tests {
     fn test_dtls_fingerprint_travels_signed_and_binds() {
         let (pk, sk) = sign::gen_keypair();
         let fp = "sha-256 0A:1B:2C";
-        let signed = sign::sign(
-            &IdPk {
-                id: "123456789".to_owned(),
-                pk: Bytes::from(vec![7u8; 32]),
-                dtls_fingerprint: fp.to_owned(),
-                ..Default::default()
-            }
-            .write_to_bytes()
-            .unwrap(),
-            &sk,
-        );
+        let id_pk = IdPk {
+            id: "123456789".to_owned(),
+            pk: Bytes::from(vec![7u8; 32]),
+            dtls_fingerprint: fp.to_owned(),
+            ..Default::default()
+        };
+        let signed = sign::sign(&id_pk.write_to_bytes().unwrap(), &sk);
+        let si = SignedId {
+            id: signed.clone().into(),
+            ..Default::default()
+        };
 
-        let (id, their_pk, signed_fp, _, _) = decode_id_pk_dtls(&signed, &pk).unwrap();
+        let (id, their_pk, signed_fp, _, _, _) = decode_id_pk_dtls(&si, &pk).unwrap();
         assert_eq!(id, "123456789");
         assert_eq!(their_pk, [7u8; 32]);
         assert_eq!(signed_fp, fp);
@@ -3721,11 +3743,42 @@ mod tests {
         // The fingerprint is under the signature: a blob verified with another key yields
         // nothing, and one whose payload was edited in transit fails verification.
         let (other_pk, _) = sign::gen_keypair();
-        assert!(decode_id_pk_dtls(&signed, &other_pk).is_err());
-        let mut tampered = signed.clone();
-        let last = tampered.len() - 1;
-        tampered[last] ^= 1;
+        assert!(decode_id_pk_dtls(&si, &other_pk).is_err());
+        let mut tampered = si.clone();
+        let mut sig = tampered.id.to_vec();
+        let last = sig.len() - 1;
+        sig[last] ^= 1;
+        tampered.id = sig.into();
         assert!(decode_id_pk_dtls(&tampered, &pk).is_err());
+
+        // The payload carried in `id_pk` must match the Ed25519 signature.
+        let mut wrong_payload = si.clone();
+        wrong_payload.id_pk = Bytes::from(vec![1u8; 4]);
+        assert!(decode_id_pk_dtls(&wrong_payload, &pk).is_err());
+
+        // An ML-DSA signature over the same payload is verified when present.
+        let (pq_pk, pq_sk) = hbb_common::pq_sig::generate();
+        let id_pk = IdPk {
+            id: "123456789".to_owned(),
+            pk: Bytes::from(vec![7u8; 32]),
+            dtls_fingerprint: fp.to_owned(),
+            pq_pk: pq_pk.into(),
+            ..Default::default()
+        }
+        .write_to_bytes()
+        .unwrap();
+        let ed_sig = sign::sign(&id_pk, &sk);
+        let pq_sig = hbb_common::pq_sig::sign(&pq_sk, &id_pk).unwrap();
+        let pq_si = SignedId {
+            id: ed_sig.into(),
+            id_pk: id_pk.into(),
+            pq_signature: pq_sig.into(),
+            ..Default::default()
+        };
+        assert!(decode_id_pk_dtls(&pq_si, &pk).is_ok());
+        let mut bad_pq = pq_si.clone();
+        bad_pq.pq_signature = Bytes::from(vec![0u8; hbb_common::pq_sig::SIGNATURE_BYTES]);
+        assert!(decode_id_pk_dtls(&bad_pq, &pk).is_err());
 
         // `decode_id_pk` is the same blob minus the fingerprint, so the field is invisible to
         // non-WebRTC handshakes.

@@ -438,29 +438,21 @@ impl Client {
         }
         // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
+            let mut conn =
+                connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT).await?;
+            Self::direct_secure_connection(peer, key, &mut conn).await?;
             return Ok((
-                (
-                    connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT)
-                        .await?,
-                    true,
-                    None,
-                    None,
-                    "TCP",
-                ),
+                (conn, true, None, None, "TCP"),
                 (0, "".to_owned()),
                 false,
             ));
         }
         // Allow connect to {domain}:{port}
         if hbb_common::is_domain_port_str(peer) {
+            let mut conn = connect_tcp_local(peer, None, CONNECT_TIMEOUT).await?;
+            Self::direct_secure_connection(peer, key, &mut conn).await?;
             return Ok((
-                (
-                    connect_tcp_local(peer, None, CONNECT_TIMEOUT).await?,
-                    true,
-                    None,
-                    None,
-                    "TCP",
-                ),
+                (conn, true, None, None, "TCP"),
                 (0, "".to_owned()),
                 false,
             ));
@@ -1660,6 +1652,106 @@ impl Client {
     }
 
     /// Establish secure connection with the server.
+    /// Direct-IP handshake with peer-to-peer trust.
+    ///
+    /// The peer proves possession of its ML-DSA-87 identity key, and the key is pinned on first
+    /// contact (TOFU). A configured `key` additionally authenticates the Ed25519 half, so a
+    /// deployment can skip TOFU by setting it to the peer's Ed25519 public key. The stream is
+    /// keyed with X25519 + ML-KEM-1024 version 2.
+    async fn direct_secure_connection(
+        peer: &str,
+        key: &str,
+        conn: &mut Stream,
+    ) -> ResultType<()> {
+        const TRUSTED_PEERS: &str = "direct-trusted-peers";
+        let bytes = match timeout(READ_TIMEOUT, conn.next()).await? {
+            Some(res) => res?,
+            None => bail!("Direct peer closed before the secure handshake"),
+        };
+        let msg = Message::parse_from_bytes(&bytes)?;
+        let Some(message::Union::SignedId(si)) = msg.union else {
+            bail!("Direct peer did not start the secure handshake");
+        };
+        if si.id_pk.is_empty() || si.pq_signature.is_empty() {
+            bail!("Direct peer does not support an authenticated secure connection");
+        }
+        let id_pk_bytes = si.id_pk.to_vec();
+        let id_pk = IdPk::parse_from_bytes(&id_pk_bytes)?;
+        if id_pk.pq_pk.is_empty()
+            || !hbb_common::pq_sig::verify(&id_pk.pq_pk, &id_pk_bytes, &si.pq_signature)
+        {
+            bail!("Direct peer ML-DSA identity signature failed");
+        }
+        if !key.is_empty() {
+            let rs_pk = get_rs_pk(key).ok_or_else(|| anyhow!("invalid direct peer key"))?;
+            if id_pk.ed25519_pk.as_ref() != rs_pk.0.as_slice() {
+                bail!("Direct peer identity does not match the configured key");
+            }
+            if sign::verify(&si.id, &rs_pk)
+                .map_err(|_| anyhow!("Direct peer signature mismatch"))?
+                != id_pk_bytes
+            {
+                bail!("Direct peer signature payload mismatch");
+            }
+        }
+        // TOFU: pin the ML-DSA identity per address. The first connection trusts what it sees;
+        // later connections must present the same key.
+        let mut trusted: HashMap<String, String> =
+            serde_json::from_str(&LocalConfig::get_option(TRUSTED_PEERS)).unwrap_or_default();
+        let encoded = crate::encode64(&id_pk.pq_pk);
+        let fingerprint = crate::common::pk_to_fingerprint(id_pk.pq_pk.to_vec());
+        match trusted.get(peer) {
+            Some(pinned) if pinned != &encoded => {
+                bail!(
+                    "Direct peer identity changed (fingerprint {fingerprint}); clear {TRUSTED_PEERS} to re-pair"
+                );
+            }
+            Some(_) => {}
+            None => {
+                trusted.insert(peer.to_owned(), encoded);
+                LocalConfig::set_option(TRUSTED_PEERS.to_owned(), serde_json::to_string(&trusted)?);
+                log::info!("Pinned direct peer {peer} fingerprint {fingerprint}");
+            }
+        }
+        let their_pk_b: [u8; 32] = id_pk
+            .pk
+            .as_ref()
+            .try_into()
+            .map_err(|_| anyhow!("invalid direct peer public key"))?;
+        let (asymmetric_value, symmetric_value, key) = create_symmetric_key_msg(their_pk_b);
+        let picked = hbb_common::tcp::kx_version_for(id_pk.kx_version);
+        let (kem_ciphertext, kem_shared) = if picked >= 2 {
+            if id_pk.kem_pk.is_empty() {
+                bail!("Direct peer did not offer an ML-KEM key");
+            }
+            let (ciphertext, shared) = hbb_common::kem::encapsulate(&id_pk.kem_pk)?;
+            (Bytes::from(ciphertext), Some(shared))
+        } else {
+            (Bytes::new(), None)
+        };
+        let mut msg_out = Message::new();
+        msg_out.set_public_key(PublicKey {
+            asymmetric_value: asymmetric_value.clone(),
+            symmetric_value,
+            kx_version: picked,
+            kem_ciphertext,
+            ..Default::default()
+        });
+        timeout(CONNECT_TIMEOUT, conn.send(&msg_out)).await??;
+        conn.set_negotiated_key(
+            key,
+            true,
+            &hbb_common::tcp::KxTranscript {
+                initiator_pk: &asymmetric_value,
+                responder_pk: &their_pk_b,
+                advertised: id_pk.kx_version,
+                picked,
+                kem_shared: kem_shared.as_ref().map(|s| s.as_slice()),
+            },
+        )?;
+        Ok(())
+    }
+
     async fn secure_connection(
         peer_id: &str,
         signed_id_pk: Vec<u8>,
@@ -1708,8 +1800,8 @@ impl Client {
                 let bytes = res?;
                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
                     if let Some(message::Union::SignedId(si)) = msg_in.union {
-                        if let Ok((id, their_pk_b, signed_fp, kx_version, kem_pk)) =
-                            decode_id_pk_dtls(&si.id, &sign_pk)
+                        if let Ok((id, their_pk_b, signed_fp, kx_version, kem_pk, _pq_pk)) =
+                            decode_id_pk_dtls(&si, &sign_pk)
                         {
                             if id == peer_id {
                                 // WebRTC only: bind the DTLS channel to the verified peer identity.
@@ -5977,6 +6069,77 @@ mod kx_tests {
         conn.send(&test_delay(1)).await.unwrap();
         let decrypted = matches!(conn.next().await, Some(Ok(b)) if delay_in(&b) == Some(2));
         (seen.await.unwrap(), decrypted)
+    }
+
+    #[tokio::test]
+    async fn test_direct_peer_pins_identity_and_exchanges_application_data() {
+        let (ed_pk, ed_sk) = sign::gen_keypair();
+        let (pq_pk, pq_sk) = hbb_common::pq_sig::generate();
+        let (kem_pk, kem_sk) = hbb_common::kem::generate();
+        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
+            .await
+            .unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, addr) = listener.accept().await.unwrap();
+            let mut s = FramedStream::from(stream, addr);
+            let (our_pk_b, our_sk_b) = box_::gen_keypair();
+            let id_pk = IdPk {
+                id: "direct-peer".to_owned(),
+                pk: our_pk_b.0.to_vec().into(),
+                kx_version: KX_VERSION_LATEST,
+                kem_pk: kem_pk.into(),
+                ed25519_pk: ed_pk.0.to_vec().into(),
+                pq_pk: pq_pk.clone().into(),
+                ..Default::default()
+            };
+            let id_pk_bytes = id_pk.write_to_bytes().unwrap();
+            let ed_sig = sign::sign(&id_pk_bytes, &ed_sk);
+            let pq_sig = hbb_common::pq_sig::sign(&pq_sk, &id_pk_bytes).unwrap();
+            let mut msg = Message::new();
+            msg.set_signed_id(SignedId {
+                id: ed_sig.into(),
+                id_pk: id_pk_bytes.into(),
+                pq_signature: pq_sig.into(),
+                ..Default::default()
+            });
+            s.send(&msg).await.unwrap();
+            let bytes = s.next().await.unwrap().unwrap();
+            let Some(message::Union::PublicKey(pk)) =
+                Message::parse_from_bytes(&bytes).unwrap().union
+            else {
+                panic!("expected the controller's public key");
+            };
+            let key =
+                Encrypt::decode(&pk.symmetric_value, &pk.asymmetric_value, &our_sk_b).unwrap();
+            let kem_shared = hbb_common::kem::decapsulate(&kem_sk, &pk.kem_ciphertext).unwrap();
+            s.set_key_split(
+                key,
+                false,
+                &KxTranscript {
+                    initiator_pk: &pk.asymmetric_value,
+                    responder_pk: &our_pk_b.0,
+                    advertised: KX_VERSION_LATEST,
+                    picked: pk.kx_version,
+                    kem_shared: Some(&kem_shared),
+                },
+            )
+            .unwrap();
+            s.send(&test_delay(2)).await.unwrap();
+            let decrypted = matches!(s.next().await, Some(Ok(b)) if delay_in(&b) == Some(1));
+            tx.send(decrypted).ok();
+        });
+
+        let peer = format!("direct-test-{}", Uuid::new_v4());
+        let mut conn = connect_tcp(host, 3000).await.unwrap();
+        Client::direct_secure_connection(&peer, "", &mut conn)
+            .await
+            .unwrap();
+        assert!(conn.is_secured());
+        conn.send(&test_delay(1)).await.unwrap();
+        let decrypted = matches!(conn.next().await, Some(Ok(b)) if delay_in(&b) == Some(2));
+        assert!(decrypted && rx.await.unwrap());
     }
 
     #[tokio::test]

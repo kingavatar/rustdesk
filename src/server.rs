@@ -268,6 +268,7 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
         let mut sk_ = [0u8; sign::SECRETKEYBYTES];
         sk_[..].copy_from_slice(&sk);
         let sk = sign::SecretKey(sk_);
+        let (pq_sk, pq_pk) = Config::get_pq_key_pair();
         let mut msg_out = Message::new();
         let (our_pk_b, our_sk_b) = box_::gen_keypair();
         // On a WebRTC transport, bind our DTLS certificate fingerprint to our signed identity so
@@ -293,21 +294,23 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
         } else {
             (Vec::new(), None)
         };
+        let id_pk_bytes = IdPk {
+            id: Config::get_id(),
+            pk: Bytes::from(our_pk_b.0.to_vec()),
+            dtls_fingerprint,
+            kx_version: advertised,
+            kem_pk: Bytes::from(kem_pk),
+            ed25519_pk: Bytes::from(pk.clone()),
+            pq_pk: Bytes::from(pq_pk),
+            ..Default::default()
+        }
+        .write_to_bytes()
+        .unwrap_or_default();
+        let pq_signature = hbb_common::pq_sig::sign(&pq_sk, &id_pk_bytes)?;
         msg_out.set_signed_id(SignedId {
-            id: sign::sign(
-                &IdPk {
-                    id: Config::get_id(),
-                    pk: Bytes::from(our_pk_b.0.to_vec()),
-                    dtls_fingerprint,
-                    kx_version: advertised,
-                    kem_pk: Bytes::from(kem_pk),
-                    ..Default::default()
-                }
-                .write_to_bytes()
-                .unwrap_or_default(),
-                &sk,
-            )
-            .into(),
+            id: sign::sign(&id_pk_bytes, &sk).into(),
+            id_pk: id_pk_bytes.into(),
+            pq_signature: pq_signature.into(),
             ..Default::default()
         });
         timeout(CONNECT_TIMEOUT, stream.send(&msg_out)).await??;

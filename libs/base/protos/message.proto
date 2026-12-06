@@ -719,7 +719,13 @@ message PublicKey {
   bytes kem_ciphertext = 4;
 }
 
-message SignedId { bytes id = 1; }
+message SignedId {
+  bytes id = 1;
+  // Serialized IdPk payload the signatures cover. Empty for peers before v2 identities.
+  bytes id_pk = 2;
+  // ML-DSA-87 signature over id_pk. Empty for peers before PQ identities.
+  bytes pq_signature = 3;
+}
 
 message AudioFormat {
   uint32 sample_rate = 1;
