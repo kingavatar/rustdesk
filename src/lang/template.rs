@@ -834,5 +834,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", ""),
         ("unicode-input-tip", ""),
         ("Remote terminal access requires an active desktop session", ""),
-    ].iter().cloned().collect();
+        ("Direct access pairing key", ""),
+        ("direct_pairing_key_tip", ""),
+].iter().cloned().collect();
 }

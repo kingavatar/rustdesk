@@ -1442,6 +1442,14 @@ async fn direct_server(server: ServerPtr) {
                         "Direct Ed25519 identity key: {}",
                         crate::encode64(Config::get_key_pair().1)
                     );
+                    if Config::get_option(OPTION_DIRECT_PAIRING_KEY)
+                        .trim()
+                        .is_empty()
+                    {
+                        log::warn!(
+                            "Direct access is running without a pairing key; set one on both devices (or a peer key on the client) to prevent first-connection MITM"
+                        );
+                    }
                 }
                 Err(err) => {
                     // to-do: pass to ui

@@ -1663,6 +1663,12 @@ impl Client {
         key: &str,
         conn: &mut Stream,
     ) -> ResultType<()> {
+        let pairing_key = Config::get_option(keys::OPTION_DIRECT_PAIRING_KEY)
+            .trim()
+            .to_owned();
+        if pairing_key.is_empty() && key.is_empty() {
+            bail!("Direct IP requires a pairing key or the peer's configured key; set the same pairing key on both devices");
+        }
         const TRUSTED_PEERS: &str = "direct-trusted-peers";
         let bytes = match timeout(READ_TIMEOUT, conn.next()).await? {
             Some(res) => res?,
@@ -1747,6 +1753,11 @@ impl Client {
                 advertised: id_pk.kx_version,
                 picked,
                 kem_shared: kem_shared.as_ref().map(|s| s.as_slice()),
+                pairing_key: if picked >= 2 && !pairing_key.is_empty() {
+                    Some(pairing_key.as_bytes())
+                } else {
+                    None
+                },
             },
         )?;
         Ok(())
@@ -1768,6 +1779,9 @@ impl Client {
         // binding is possible at all; WebRTC then proceeds like TCP's non-secure fallback —
         // DTLS-encrypted but reported unsecured. TCP/UDP/relay keep their existing behavior.
         let is_webrtc = conn.is_webrtc();
+        let pairing_key = Config::get_option(keys::OPTION_DIRECT_PAIRING_KEY)
+            .trim()
+            .to_owned();
         let mut sign_pk = None;
         let mut option_pk = None;
         if !signed_id_pk.is_empty() {
@@ -1853,6 +1867,11 @@ impl Client {
                                         advertised: kx_version,
                                         picked,
                                         kem_shared: kem_shared.as_ref().map(|s| s.as_slice()),
+                                        pairing_key: if picked >= 2 && !pairing_key.is_empty() {
+                                            Some(pairing_key.as_bytes())
+                                        } else {
+                                            None
+                                        },
                                     },
                                 )?;
                             } else {
@@ -6051,12 +6070,19 @@ mod kx_tests {
             } else {
                 None
             };
+            let pairing_key =
+                Config::get_option(keys::OPTION_DIRECT_PAIRING_KEY).trim().to_owned();
             let t = KxTranscript {
                 initiator_pk: &pk.asymmetric_value,
                 responder_pk: &our_pk_b.0,
                 advertised,
                 picked: run_version,
                 kem_shared: kem_shared.as_ref().map(|s| s.as_slice()),
+                pairing_key: if run_version >= 2 && !pairing_key.is_empty() {
+                    Some(pairing_key.as_bytes())
+                } else {
+                    None
+                },
             };
             if t.picked == 0 {
                 s.set_key(key);
@@ -6093,6 +6119,7 @@ mod kx_tests {
     #[tokio::test]
     async fn test_direct_peer_pins_identity_and_exchanges_application_data() {
         let (ed_pk, ed_sk) = sign::gen_keypair();
+        let ed_pk_b64 = crate::encode64(ed_pk.0);
         let (pq_pk, pq_sk) = hbb_common::pq_sig::generate();
         let (kem_pk, kem_sk) = hbb_common::kem::generate();
         let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
@@ -6133,6 +6160,8 @@ mod kx_tests {
             let key =
                 Encrypt::decode(&pk.symmetric_value, &pk.asymmetric_value, &our_sk_b).unwrap();
             let kem_shared = hbb_common::kem::decapsulate(&kem_sk, &pk.kem_ciphertext).unwrap();
+            let pairing_key =
+                Config::get_option(keys::OPTION_DIRECT_PAIRING_KEY).trim().to_owned();
             s.set_key_split(
                 key,
                 false,
@@ -6142,6 +6171,11 @@ mod kx_tests {
                     advertised: KX_VERSION_LATEST,
                     picked: pk.kx_version,
                     kem_shared: Some(&kem_shared),
+                    pairing_key: if pk.kx_version >= 2 && !pairing_key.is_empty() {
+                        Some(pairing_key.as_bytes())
+                    } else {
+                        None
+                    },
                 },
             )
             .unwrap();
@@ -6152,7 +6186,7 @@ mod kx_tests {
 
         let peer = format!("direct-test-{}", Uuid::new_v4());
         let mut conn = connect_tcp(host, 3000).await.unwrap();
-        Client::direct_secure_connection(&peer, "", &mut conn)
+        Client::direct_secure_connection(&peer, &ed_pk_b64, &mut conn)
             .await
             .unwrap();
         assert!(conn.is_secured());

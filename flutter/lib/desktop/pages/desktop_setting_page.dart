@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -1509,6 +1510,8 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
 
   List<Widget> directIp(BuildContext context) {
     TextEditingController controller = TextEditingController();
+    TextEditingController pairingKeyController = TextEditingController(
+        text: bind.mainGetOptionSync(key: kOptionDirectPairingKey));
     update(bool v) => setState(() {});
     RxBool applyEnabled = false.obs;
     return [
@@ -1570,6 +1573,50 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
 
         return tmpWrapper();
       }(),
+      _LabeledTextField(
+        context,
+        'Direct access pairing key',
+        pairingKeyController,
+        '',
+        !locked,
+        false,
+      ),
+      Row(
+        children: [
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            tooltip: translate('Generate'),
+            onPressed: !locked
+                ? () async {
+                    final key = _generatePairingKey();
+                    pairingKeyController.text = key;
+                    await bind.mainSetOption(
+                        key: kOptionDirectPairingKey, value: key);
+                  }
+                : null,
+          ),
+          IconButton(
+            icon: const Icon(Icons.copy),
+            tooltip: translate('Copy'),
+            onPressed: () => Clipboard.setData(
+                ClipboardData(text: pairingKeyController.text.trim())),
+          ),
+          ElevatedButton(
+            onPressed: !locked
+                ? () async {
+                    await bind.mainSetOption(
+                        key: kOptionDirectPairingKey,
+                        value: pairingKeyController.text.trim());
+                  }
+                : null,
+            child: Text(translate('Apply')),
+          ),
+        ],
+      ).marginOnly(left: _kCardLeftMargin, bottom: 8),
+      Text(
+        translate('direct_pairing_key_tip'),
+        style: TextStyle(fontSize: 12, color: MyTheme.darkGray),
+      ).marginOnly(left: _kCardLeftMargin, bottom: 8),
     ];
   }
 
@@ -3079,6 +3126,11 @@ Widget _SubButton(String label, Function() onPressed, [bool enabled = true]) {
 }
 
 // ignore: non_constant_identifier_names
+String _generatePairingKey() {
+  final rnd = Random.secure();
+  return base64Encode(List<int>.generate(32, (_) => rnd.nextInt(256)));
+}
+
 Widget _SubLabeledWidget(BuildContext context, String label, Widget child,
     {bool enabled = true}) {
   return Row(

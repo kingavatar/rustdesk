@@ -328,6 +328,15 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                                 );
                             }
                             let picked = pk.kx_version;
+                            let pairing_key = if picked >= 2 {
+                                Config::get_option(
+                                    base::config::keys::OPTION_DIRECT_PAIRING_KEY,
+                                )
+                                .trim()
+                                .to_owned()
+                            } else {
+                                String::new()
+                            };
                             let kem_shared = if picked >= 2 {
                                 let Some(secret) = kem_sk.as_ref() else {
                                     bail!("Handshake failed: key exchange version 2 was not offered");
@@ -353,6 +362,11 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                                     advertised,
                                     picked,
                                     kem_shared: kem_shared.as_ref().map(|s| s.as_slice()),
+                                    pairing_key: if pairing_key.is_empty() {
+                                        None
+                                    } else {
+                                        Some(pairing_key.as_bytes())
+                                    },
                                 },
                             )?;
                         } else if pk.asymmetric_value.is_empty() {
