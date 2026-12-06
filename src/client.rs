@@ -472,6 +472,9 @@ impl Client {
         } else {
             (peer, "", key, token)
         };
+        if other_server.is_empty() && crate::common::is_lan_only() {
+            bail!("No ID server is configured. Connect with a direct IP address.");
+        }
         let (rendezvous_server, servers, contained) = if other_server.is_empty() {
             crate::get_rendezvous_server(1_000).await
         } else {
@@ -610,6 +613,11 @@ impl Client {
     /// Relay-only ICE can then gather nothing. WebSocket does not: it tunnels only the signaling
     /// and relay legs, so the offer keeps full ICE and direct is exactly what it is there for.
     fn should_create_webrtc_offerer(interface: &impl Interface) -> bool {
+        // LAN-only connections use direct TCP; ICE would only gather public STUN/TURN
+        // candidates from hosts this build must not contact.
+        if crate::common::is_lan_only() {
+            return false;
+        }
         if !crate::get_webrtc_enabled() {
             return false;
         }
@@ -1658,11 +1666,7 @@ impl Client {
         key: &str,
         conn: &mut Stream,
     ) -> ResultType<Option<Vec<u8>>> {
-        let rs_pk = get_rs_pk(if key.is_empty() {
-            config::RS_PUB_KEY
-        } else {
-            key
-        });
+        let rs_pk = get_rs_pk(key);
         // A WebRTC channel is peer-authenticated only once its DTLS fingerprint is bound to the
         // verified peer identity below. Once a trusted identity IS established, every binding
         // failure fails closed: any peer able to answer WebRTC also signs its fingerprint, so a
@@ -1704,7 +1708,7 @@ impl Client {
                 let bytes = res?;
                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
                     if let Some(message::Union::SignedId(si)) = msg_in.union {
-                        if let Ok((id, their_pk_b, signed_fp, kx_version)) =
+                        if let Ok((id, their_pk_b, signed_fp, kx_version, kem_pk)) =
                             decode_id_pk_dtls(&si.id, &sign_pk)
                         {
                             if id == peer_id {
@@ -1729,11 +1733,22 @@ impl Client {
                                 } else {
                                     hbb_common::tcp::kx_version_for(kx_version)
                                 };
+                                let (kem_ciphertext, kem_shared) = if picked >= 2 {
+                                    if kem_pk.is_empty() {
+                                        bail!("key exchange version 2 was offered without an ML-KEM key");
+                                    }
+                                    let (ciphertext, shared) =
+                                        hbb_common::kem::encapsulate(&kem_pk)?;
+                                    (Bytes::from(ciphertext), Some(shared))
+                                } else {
+                                    (Bytes::new(), None)
+                                };
                                 let mut msg_out = Message::new();
                                 msg_out.set_public_key(PublicKey {
                                     asymmetric_value: asymmetric_value.clone(),
                                     symmetric_value,
                                     kx_version: picked,
+                                    kem_ciphertext,
                                     ..Default::default()
                                 });
                                 timeout(CONNECT_TIMEOUT, conn.send(&msg_out)).await??;
@@ -1745,6 +1760,7 @@ impl Client {
                                         responder_pk: &their_pk_b,
                                         advertised: kx_version,
                                         picked,
+                                        kem_shared: kem_shared.as_ref().map(|s| s.as_slice()),
                                     },
                                 )?;
                             } else {
@@ -5370,6 +5386,9 @@ pub mod peer_online {
     }
 
     async fn create_online_stream() -> ResultType<Stream> {
+        if crate::common::is_lan_only() {
+            bail!("No ID server is configured");
+        }
         let (rendezvous_server, _servers, _contained) =
             crate::get_rendezvous_server(READ_TIMEOUT).await;
         let tmp: Vec<&str> = rendezvous_server.split(":").collect();
@@ -5872,17 +5891,24 @@ mod kx_tests {
         rs_sk: sign::SecretKey,
     ) -> (String, Vec<u8>, oneshot::Receiver<Seen>) {
         let (sign_pk, sign_sk) = sign::gen_keypair();
-        let id_pk = |pk: &[u8], kx_version| {
+        let (kem_pk, kem_sk) = if advertised >= 2 {
+            let (public, secret) = hbb_common::kem::generate();
+            (public, Some(secret))
+        } else {
+            (Vec::new(), None)
+        };
+        let id_pk = |pk: &[u8], kx_version, kem_pk: &[u8]| {
             IdPk {
                 id: PEER_ID.to_owned(),
                 pk: pk.to_vec().into(),
                 kx_version,
+                kem_pk: kem_pk.to_vec().into(),
                 ..Default::default()
             }
             .write_to_bytes()
             .unwrap()
         };
-        let signed_id_pk = sign::sign(&id_pk(&sign_pk.0, 0), &rs_sk);
+        let signed_id_pk = sign::sign(&id_pk(&sign_pk.0, 0, &[]), &rs_sk);
         let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
             .await
             .unwrap();
@@ -5894,7 +5920,7 @@ mod kx_tests {
             let (our_pk_b, our_sk_b) = box_::gen_keypair();
             let mut msg = Message::new();
             msg.set_signed_id(SignedId {
-                id: sign::sign(&id_pk(&our_pk_b.0, advertised), &sign_sk).into(),
+                id: sign::sign(&id_pk(&our_pk_b.0, advertised, &kem_pk), &sign_sk).into(),
                 ..Default::default()
             });
             s.send(&msg).await.unwrap();
@@ -5906,11 +5932,20 @@ mod kx_tests {
             };
             let key =
                 Encrypt::decode(&pk.symmetric_value, &pk.asymmetric_value, &our_sk_b).unwrap();
+            let run_version = run.unwrap_or(pk.kx_version);
+            let kem_shared = if run_version >= 2 {
+                let secret = kem_sk.as_ref().expect("stub advertised version 2");
+                assert!(!pk.kem_ciphertext.is_empty());
+                Some(hbb_common::kem::decapsulate(secret, &pk.kem_ciphertext).unwrap())
+            } else {
+                None
+            };
             let t = KxTranscript {
                 initiator_pk: &pk.asymmetric_value,
                 responder_pk: &our_pk_b.0,
                 advertised,
-                picked: run.unwrap_or(pk.kx_version),
+                picked: run_version,
+                kem_shared: kem_shared.as_ref().map(|s| s.as_slice()),
             };
             if t.picked == 0 {
                 s.set_key(key);
@@ -5945,8 +5980,15 @@ mod kx_tests {
     }
 
     #[tokio::test]
-    async fn test_new_peers_pick_version_1_and_exchange_application_data() {
+    async fn test_new_peers_pick_version_2_and_exchange_application_data() {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, None).await;
+        assert_eq!(seen.picked, KX_VERSION_LATEST);
+        assert!(seen.decrypted && decrypted);
+    }
+
+    #[tokio::test]
+    async fn test_a_version_1_peer_still_exchanges_application_data() {
+        let (seen, decrypted) = handshake(1, None).await;
         assert_eq!(seen.picked, 1);
         assert!(seen.decrypted && decrypted);
     }
@@ -5963,7 +6005,14 @@ mod kx_tests {
         // The controlled side takes 0 from a controller without versions, so a lowered pick is
         // caught by the keys disagreeing on the first application message, not before.
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
-        assert_eq!(seen.picked, 1);
+        assert_eq!(seen.picked, KX_VERSION_LATEST);
+        assert!(!seen.decrypted && !decrypted);
+    }
+
+    #[tokio::test]
+    async fn test_a_v2_pick_run_as_v1_decrypts_nothing() {
+        let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(1)).await;
+        assert_eq!(seen.picked, KX_VERSION_LATEST);
         assert!(!seen.decrypted && !decrypted);
     }
 }

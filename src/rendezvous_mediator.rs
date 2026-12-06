@@ -322,6 +322,7 @@ impl RendezvousMediator {
         crate::hbbs_http::sync::start();
         #[cfg(target_os = "windows")]
         if crate::platform::is_installed() && crate::is_server() {
+            // The scheduler starts but returns without contacting any update service.
             crate::updater::start_auto_update();
         }
         check_zombie();
@@ -355,6 +356,14 @@ impl RendezvousMediator {
                 let servers = Config::get_rendezvous_servers();
                 SHOULD_EXIT.store(false, Ordering::SeqCst);
                 MANUAL_RESTARTED.store(false, Ordering::SeqCst);
+                if servers.is_empty() {
+                    // LAN-only: there is no ID server to register with. Direct access and
+                    // LAN discovery keep running; re-check so a server configured later is
+                    // picked up without a restart.
+                    Config::reset_online();
+                    sleep(1.).await;
+                    continue;
+                }
                 for host in servers.clone() {
                     let server = server.clone();
                     let timeout = timeout.clone();

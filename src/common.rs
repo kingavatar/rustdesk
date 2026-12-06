@@ -12,7 +12,6 @@ use base::{config::keys, message_proto::*};
 #[cfg(not(target_os = "ios"))]
 use hbb_common::whoami;
 use hbb_common::{
-    allow_err,
     anyhow::{anyhow, Context},
     async_recursion::async_recursion,
     bail, base64,
@@ -130,6 +129,7 @@ pub fn init_sodium() {
 
 pub fn global_init() -> bool {
     init_sodium();
+    apply_lan_defaults();
     #[cfg(all(target_os = "linux", feature = "drm"))]
     crate::platform::linux::dispatch_wayland_display_probe();
     #[cfg(target_os = "linux")]
@@ -139,6 +139,36 @@ pub fn global_init() -> bool {
         }
     }
     true
+}
+
+/// Defaults for a build that has no ID/rendezvous server of its own.
+///
+/// Inserted into the config defaults, so a value the user saves (including turning direct
+/// access off) still wins, and a custom client config applied later overrides these too.
+fn apply_lan_defaults() {
+    use hbb_common::config::{DEFAULT_LOCAL_SETTINGS, DEFAULT_SETTINGS};
+    let mut settings = DEFAULT_SETTINGS.write().unwrap();
+    // Direct IP access is the only transport until the user configures a server.
+    settings
+        .entry(keys::OPTION_DIRECT_SERVER.to_owned())
+        .or_insert_with(|| "Y".to_owned());
+    settings
+        .entry(keys::OPTION_ENABLE_LAN_DISCOVERY.to_owned())
+        .or_insert_with(|| "Y".to_owned());
+    settings
+        .entry(keys::OPTION_ALLOW_AUTO_UPDATE.to_owned())
+        .or_insert_with(|| "N".to_owned());
+    drop(settings);
+    DEFAULT_LOCAL_SETTINGS
+        .write()
+        .unwrap()
+        .entry(keys::OPTION_ENABLE_CHECK_UPDATE.to_owned())
+        .or_insert_with(|| "N".to_owned());
+}
+
+/// True when no rendezvous/ID server is configured: direct IP and LAN discovery only.
+pub fn is_lan_only() -> bool {
+    Config::get_rendezvous_servers().is_empty()
 }
 
 pub fn global_clean() {}
@@ -702,6 +732,11 @@ impl Drop for CheckTestNatType {
 }
 
 pub fn test_nat_type() {
+    // NAT/STUN probing is only meaningful with a rendezvous server, and the defaults are
+    // public STUN hosts. A LAN-only build must not contact them.
+    if is_lan_only() {
+        return;
+    }
     test_ipv6_sync();
     use std::sync::atomic::{AtomicBool, Ordering};
     std::thread::spawn(move || {
@@ -798,6 +833,9 @@ async fn test_nat_type_() -> ResultType<bool> {
 }
 
 pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, bool) {
+    if is_lan_only() {
+        return (String::new(), Vec::new(), false);
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let (mut a, mut b) = get_rendezvous_server_(ms_timeout);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1067,13 +1105,7 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
 }
 
 pub fn check_software_update() {
-    if is_custom_client() {
-        return;
-    }
-    let opt = LocalConfig::get_option(keys::OPTION_ENABLE_CHECK_UPDATE);
-    if config::option2bool(keys::OPTION_ENABLE_CHECK_UPDATE, &opt) {
-        std::thread::spawn(move || allow_err!(do_check_software_update()));
-    }
+    // This build is LAN/offline only: never contact the RustDesk update service.
 }
 
 pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String> {
@@ -1185,7 +1217,10 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
 // No need to check `danger_accept_invalid_cert` for now.
 // Because the url is always `https://api.rustdesk.com/version/latest`.
 #[tokio::main(flavor = "current_thread")]
+#[allow(unreachable_code)]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
+    // LAN/offline build: never contact the update service.
+    return Ok(());
     let (request, url) =
         hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
     let proxy_conf = Config::get_socks();
@@ -1317,7 +1352,7 @@ fn get_api_server_(api: String, custom: String) -> String {
             return format!("http://{}", s);
         }
     }
-    "https://admin.rustdesk.com".to_owned()
+    String::new()
 }
 
 #[inline]
@@ -2172,17 +2207,14 @@ pub async fn get_key(sync: bool) -> String {
         }
     }
     #[cfg(target_os = "ios")]
-    let mut key = Config::get_option("key");
+    let key = Config::get_option("key");
     #[cfg(not(target_os = "ios"))]
-    let mut key = if sync {
+    let key = if sync {
         Config::get_option("key")
     } else {
         let mut options = crate::ipc::get_options_async().await;
         options.remove("key").unwrap_or_default()
     };
-    if key.is_empty() {
-        key = config::RS_PUB_KEY.to_owned();
-    }
     key
 }
 
@@ -2332,6 +2364,7 @@ async fn key_exchange(conn: &mut Stream, key: &str, log_on_success: bool) -> Res
                         // The signed X25519 high bit marks servers that sign their parameters.
                         // X25519 ignores that bit, so old clients use the key unchanged; keep
                         // the bytes as signed, since the transcript and KxParams carry them so.
+                        let mut kem_pk = Vec::new();
                         if their_pk_b[31] & 0x80 != 0 || !ex.signed_params.is_empty() {
                             let params = sign::verify(&ex.signed_params, &rs_pk)
                                 .ok()
@@ -2346,14 +2379,25 @@ async fn key_exchange(conn: &mut Stream, key: &str, log_on_success: bool) -> Res
                             if params.pk[..] != their_pk_b[..] || params.version != ex.version {
                                 bail!("Key exchange version or public key does not match its signature");
                             }
+                            kem_pk = params.kem_pk.to_vec();
                         }
+                        let picked = hbb_common::tcp::kx_version_for(ex.version);
+                        let (kem_ciphertext, kem_shared) = if picked >= 2 {
+                            if kem_pk.is_empty() {
+                                bail!("Key exchange version 2 was offered without an ML-KEM key");
+                            }
+                            let (ciphertext, shared) = hbb_common::kem::encapsulate(&kem_pk)?;
+                            (Bytes::from(ciphertext), Some(shared))
+                        } else {
+                            (Bytes::new(), None)
+                        };
                         let (asymmetric_value, symmetric_value, key) =
                             create_symmetric_key_msg(their_pk_b);
-                        let picked = hbb_common::tcp::kx_version_for(ex.version);
                         let mut msg_out = RendezvousMessage::new();
                         msg_out.set_key_exchange(KeyExchange {
                             keys: vec![asymmetric_value.clone(), symmetric_value],
                             version: picked,
+                            kem_ciphertext,
                             ..Default::default()
                         });
                         timeout(CONNECT_TIMEOUT, conn.send(&msg_out)).await??;
@@ -2365,6 +2409,7 @@ async fn key_exchange(conn: &mut Stream, key: &str, log_on_success: bool) -> Res
                                 responder_pk: &their_pk_b,
                                 advertised: ex.version,
                                 picked,
+                                kem_shared: kem_shared.as_ref().map(|s| s.as_slice()),
                             },
                         )?;
                         if log_on_success {
@@ -2426,23 +2471,29 @@ pub fn get_rs_pk(str_base64: &str) -> Option<sign::PublicKey> {
 }
 
 pub fn decode_id_pk(signed: &[u8], key: &sign::PublicKey) -> ResultType<(String, [u8; 32])> {
-    let (id, pk, _, _) = decode_id_pk_dtls(signed, key)?;
+    let (id, pk, _, _, _) = decode_id_pk_dtls(signed, key)?;
     Ok((id, pk))
 }
 
 /// Like [`decode_id_pk`] but also returns the signed DTLS certificate fingerprint (empty string
-/// for non-WebRTC peers), used to bind a WebRTC DTLS channel to the verified peer identity, and
-/// the newest key exchange version the peer speaks (0, the original scheme, for a peer from
-/// before versions).
+/// for non-WebRTC peers), used to bind a WebRTC DTLS channel to the verified peer identity, the
+/// newest key exchange version the peer speaks (0, the original scheme, for a peer from before
+/// versions), and the ML-KEM-1024 encapsulation key for version 2 (empty otherwise).
 pub fn decode_id_pk_dtls(
     signed: &[u8],
     key: &sign::PublicKey,
-) -> ResultType<(String, [u8; 32], String, u32)> {
+) -> ResultType<(String, [u8; 32], String, u32, Vec<u8>)> {
     let res = IdPk::parse_from_bytes(
         &sign::verify(signed, key).map_err(|_| anyhow!("Signature mismatch"))?,
     )?;
     if let Some(pk) = get_pk(&res.pk) {
-        Ok((res.id, pk, res.dtls_fingerprint, res.kx_version))
+        Ok((
+            res.id,
+            pk,
+            res.dtls_fingerprint,
+            res.kx_version,
+            res.kem_pk.to_vec(),
+        ))
     } else {
         bail!("Wrong their public length");
     }
@@ -2466,7 +2517,10 @@ pub fn create_symmetric_key_msg(their_pk_b: [u8; 32]) -> (Bytes, Bytes, secretbo
 
 #[inline]
 pub fn using_public_server() -> bool {
-    crate::get_custom_rendezvous_server(get_option("custom-rendezvous-server")).is_empty()
+    // Only an explicitly configured rustdesk.com server counts as public. With no server
+    // configured this is a LAN build, not a public-server client.
+    let server = crate::get_custom_rendezvous_server(get_option("custom-rendezvous-server"));
+    !server.is_empty() && is_public(&server)
 }
 
 pub struct ThrottledInterval {
@@ -3398,20 +3452,30 @@ mod tests {
         pk: &box_::PublicKey,
         sk: &sign::SecretKey,
         version: u32,
-    ) -> KeyExchange {
+    ) -> (KeyExchange, Option<hbb_common::kem::DecapsulationKey>) {
+        let (kem_pk, kem_sk) = if version >= 2 {
+            let (public, secret) = hbb_common::kem::generate();
+            (public, Some(secret))
+        } else {
+            (Vec::new(), None)
+        };
         let params = KxParams {
             pk: pk.0.to_vec().into(),
             version,
+            kem_pk: kem_pk.into(),
             ..Default::default()
         };
         let mut payload = hbb_common::tcp::KX_PARAMS_DOMAIN.to_vec();
         payload.extend_from_slice(&params.write_to_bytes().unwrap());
-        KeyExchange {
-            keys: vec![sign::sign(&pk.0, sk).into()],
-            version,
-            signed_params: sign::sign(&payload, sk).into(),
-            ..Default::default()
-        }
+        (
+            KeyExchange {
+                keys: vec![sign::sign(&pk.0, sk).into()],
+                version,
+                signed_params: sign::sign(&payload, sk).into(),
+                ..Default::default()
+            },
+            kem_sk,
+        )
     }
 
     async fn connect(host: &str) -> Stream {
@@ -3449,14 +3513,17 @@ mod tests {
                 let host = rendezvous_stub(move |mut s| async move {
                     let (mut eph_pk, eph_sk) = box_::gen_keypair();
                     let mut msg = RendezvousMessage::new();
-                    let ex = if signed {
+                    let (ex, kem_sk) = if signed {
                         eph_pk.0[31] |= 0x80;
                         signed_key_exchange(&eph_pk, &sk, advertised)
                     } else {
-                        KeyExchange {
-                            keys: vec![sign::sign(&eph_pk.0, &sk).into()],
-                            ..Default::default()
-                        }
+                        (
+                            KeyExchange {
+                                keys: vec![sign::sign(&eph_pk.0, &sk).into()],
+                                ..Default::default()
+                            },
+                            None,
+                        )
                     };
                     msg.set_key_exchange(ex);
                     s.send(&msg).await.unwrap();
@@ -3470,6 +3537,13 @@ mod tests {
                     let shared =
                         hbb_common::tcp::Encrypt::decode(&ex.keys[1], &ex.keys[0], &eph_sk)
                             .unwrap();
+                    let kem_shared = if ex.version >= 2 {
+                        let secret = kem_sk.as_ref().expect("server advertised version 2");
+                        assert!(!ex.kem_ciphertext.is_empty());
+                        Some(hbb_common::kem::decapsulate(secret, &ex.kem_ciphertext).unwrap())
+                    } else {
+                        None
+                    };
                     if ex.version >= 1 {
                         s.set_key_split(
                             shared,
@@ -3479,6 +3553,7 @@ mod tests {
                                 responder_pk: &eph_pk.0,
                                 advertised,
                                 picked: ex.version,
+                                kem_shared: kem_shared.as_ref().map(|s| s.as_slice()),
                             },
                         )
                         .unwrap();
@@ -3541,7 +3616,7 @@ mod tests {
             "undomained_params",
             "signed_id_pk_as_params",
         ] {
-            let mut ex = signed_key_exchange(&eph_pk, &sk, 1);
+            let (mut ex, _) = signed_key_exchange(&eph_pk, &sk, 1);
             match case {
                 "missing_signature" => ex.signed_params = Bytes::new(),
                 "stripped_version_and_signature" => {
@@ -3564,7 +3639,8 @@ mod tests {
                     ex.signed_params = signed.into();
                 }
                 "wrong_signer" => {
-                    ex.signed_params = signed_key_exchange(&eph_pk, &other_sk, 1).signed_params;
+                    let (other_ex, _) = signed_key_exchange(&eph_pk, &other_sk, 1);
+                    ex.signed_params = other_ex.signed_params;
                 }
                 "unstructured_payload" => {
                     let mut payload = eph_pk.0.to_vec();
@@ -3634,7 +3710,7 @@ mod tests {
             &sk,
         );
 
-        let (id, their_pk, signed_fp, _) = decode_id_pk_dtls(&signed, &pk).unwrap();
+        let (id, their_pk, signed_fp, _, _) = decode_id_pk_dtls(&signed, &pk).unwrap();
         assert_eq!(id, "123456789");
         assert_eq!(their_pk, [7u8; 32]);
         assert_eq!(signed_fp, fp);

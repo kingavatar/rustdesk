@@ -1188,7 +1188,11 @@ pub fn main_get_connect_status() -> String {
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let mut state = hbb_common::config::get_online_state();
+        let mut state = if crate::common::is_lan_only() {
+            1
+        } else {
+            hbb_common::config::get_online_state()
+        };
         if state > 0 {
             state = 1;
         }

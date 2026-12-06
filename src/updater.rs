@@ -152,7 +152,10 @@ fn start_auto_update_check() -> Sender<UpdateMsg> {
     return tx;
 }
 
-fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
+#[allow(unreachable_code)]
+fn start_auto_update_check_(_rx_msg: Receiver<UpdateMsg>) {
+    // LAN/offline build: no update checks or downloads.
+    return;
     std::thread::sleep(INITIAL_CHECK_DELAY);
     if let Err(e) = check_update(false) {
         log::error!("Error checking for updates: {}", e);
@@ -161,7 +164,7 @@ fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
     let mut last_check_time = Instant::now();
     let mut check_interval = DUR_ONE_DAY;
     loop {
-        let recv_res = rx_msg.recv_timeout(check_interval);
+        let recv_res = _rx_msg.recv_timeout(check_interval);
         match &recv_res {
             Ok(UpdateMsg::CheckUpdate) | Err(_) => {
                 if last_check_time.elapsed() < MIN_INTERVAL {
@@ -471,7 +474,10 @@ fn wait_for_failed_update_retry() {
 /// Starts the background silent auto-update scheduler for macOS.
 /// Called from `start_os_service()` which runs as root via LaunchDaemon.
 #[cfg(target_os = "macos")]
+#[allow(unreachable_code)]
 pub fn start_auto_update_macos() {
+    // LAN/offline build: no update checks or downloads.
+    return;
     let spawn_result = std::thread::Builder::new()
         .name("rustdesk-auto-update".to_owned())
         .spawn(|| {

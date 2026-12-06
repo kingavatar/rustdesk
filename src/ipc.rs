@@ -929,8 +929,15 @@ async fn handle(data: Data, stream: &mut Connection) {
             }
         }
         Data::OnlineStatus(_) => {
-            let x = config::get_online_state();
-            let confirmed = Config::get_key_confirmed();
+            // In LAN-only mode there is no registration with an ID server; the service is
+            // ready as soon as direct access is up.
+            let lan_only = crate::common::is_lan_only();
+            let x = if lan_only {
+                1
+            } else {
+                config::get_online_state()
+            };
+            let confirmed = lan_only || Config::get_key_confirmed();
             allow_err!(stream.send(&Data::OnlineStatus(Some((x, confirmed)))).await);
         }
         Data::ConfirmedKey(None) => {
@@ -2074,6 +2081,9 @@ pub fn get_id() -> String {
 }
 
 pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>) {
+    if crate::common::is_lan_only() {
+        return (String::new(), Vec::new());
+    }
     if let Ok(Some(v)) = get_config_async("rendezvous_server", ms_timeout).await {
         let mut urls = v.split(",");
         let a = urls.next().unwrap_or_default().to_owned();

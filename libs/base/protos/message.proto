@@ -715,6 +715,8 @@ message PublicKey {
   // The key exchange version the controller picked, the highest both sides speak; absent,
   // i.e. 0, is the original scheme.
   uint32 kx_version = 3;
+  // ML-KEM-1024 ciphertext for key exchange version 2; empty for older versions.
+  bytes kem_ciphertext = 4;
 }
 
 message SignedId { bytes id = 1; }

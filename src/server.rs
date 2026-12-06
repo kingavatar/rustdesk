@@ -287,6 +287,12 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
         } else {
             tcp::KX_VERSION_LATEST
         };
+        let (kem_pk, kem_sk) = if advertised >= 2 {
+            let (public, secret) = hbb_common::kem::generate();
+            (public, Some(secret))
+        } else {
+            (Vec::new(), None)
+        };
         msg_out.set_signed_id(SignedId {
             id: sign::sign(
                 &IdPk {
@@ -294,6 +300,7 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                     pk: Bytes::from(our_pk_b.0.to_vec()),
                     dtls_fingerprint,
                     kx_version: advertised,
+                    kem_pk: Bytes::from(kem_pk),
                     ..Default::default()
                 }
                 .write_to_bytes()
@@ -310,11 +317,6 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
                     if let Some(message::Union::PublicKey(pk)) = msg_in.union {
                         if pk.asymmetric_value.len() == box_::PUBLICKEYBYTES {
-                            let key = tcp::Encrypt::decode(
-                                &pk.symmetric_value,
-                                &pk.asymmetric_value,
-                                &our_sk_b,
-                            )?;
                             if pk.kx_version > advertised {
                                 bail!(
                                     "Handshake failed: key exchange version {} not offered, {} was",
@@ -322,6 +324,23 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                                     advertised
                                 );
                             }
+                            let picked = pk.kx_version;
+                            let kem_shared = if picked >= 2 {
+                                let Some(secret) = kem_sk.as_ref() else {
+                                    bail!("Handshake failed: key exchange version 2 was not offered");
+                                };
+                                if pk.kem_ciphertext.is_empty() {
+                                    bail!("Handshake failed: missing ML-KEM ciphertext");
+                                }
+                                Some(hbb_common::kem::decapsulate(secret, &pk.kem_ciphertext)?)
+                            } else {
+                                None
+                            };
+                            let key = tcp::Encrypt::decode(
+                                &pk.symmetric_value,
+                                &pk.asymmetric_value,
+                                &our_sk_b,
+                            )?;
                             stream.set_negotiated_key(
                                 key,
                                 false,
@@ -329,7 +348,8 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                                     initiator_pk: &pk.asymmetric_value,
                                     responder_pk: &our_pk_b.0,
                                     advertised,
-                                    picked: pk.kx_version,
+                                    picked,
+                                    kem_shared: kem_shared.as_ref().map(|s| s.as_slice()),
                                 },
                             )?;
                         } else if pk.asymmetric_value.is_empty() {
