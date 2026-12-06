@@ -5989,18 +5989,24 @@ mod kx_tests {
         } else {
             (Vec::new(), None)
         };
-        let id_pk = |pk: &[u8], kx_version, kem_pk: &[u8]| {
+        let (pq_pk, pq_sk) = if advertised >= 2 {
+            hbb_common::pq_sig::generate()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let id_pk = |pk: &[u8], kx_version, kem_pk: &[u8], pq_pk: &[u8]| {
             IdPk {
                 id: PEER_ID.to_owned(),
                 pk: pk.to_vec().into(),
                 kx_version,
                 kem_pk: kem_pk.to_vec().into(),
+                pq_pk: pq_pk.to_vec().into(),
                 ..Default::default()
             }
             .write_to_bytes()
             .unwrap()
         };
-        let signed_id_pk = sign::sign(&id_pk(&sign_pk.0, 0, &[]), &rs_sk);
+        let signed_id_pk = sign::sign(&id_pk(&sign_pk.0, 0, &[], &[]), &rs_sk);
         let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
             .await
             .unwrap();
@@ -6010,9 +6016,22 @@ mod kx_tests {
             let (stream, addr) = listener.accept().await.unwrap();
             let mut s = FramedStream::from(stream, addr);
             let (our_pk_b, our_sk_b) = box_::gen_keypair();
+            let id_pk_bytes = id_pk(&our_pk_b.0, advertised, &kem_pk, &pq_pk);
+            let ed_sig = sign::sign(&id_pk_bytes, &sign_sk);
+            let pq_sig = if advertised >= 2 {
+                hbb_common::pq_sig::sign(&pq_sk, &id_pk_bytes).unwrap()
+            } else {
+                Vec::new()
+            };
             let mut msg = Message::new();
             msg.set_signed_id(SignedId {
-                id: sign::sign(&id_pk(&our_pk_b.0, advertised, &kem_pk), &sign_sk).into(),
+                id: ed_sig.into(),
+                id_pk: if advertised >= 2 {
+                    id_pk_bytes.into()
+                } else {
+                    Bytes::new()
+                },
+                pq_signature: pq_sig.into(),
                 ..Default::default()
             });
             s.send(&msg).await.unwrap();

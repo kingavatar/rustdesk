@@ -2501,6 +2501,9 @@ pub fn decode_id_pk_dtls(
 ) -> ResultType<(String, [u8; 32], String, u32, Vec<u8>, Vec<u8>)> {
     let payload = decode_signed_payload(si, key)?;
     let res = IdPk::parse_from_bytes(&payload)?;
+    if res.kx_version >= 2 && si.pq_signature.is_empty() {
+        bail!("peer offered key exchange version 2 without an ML-DSA signature");
+    }
     if !si.pq_signature.is_empty()
         && (res.pq_pk.is_empty()
             || !hbb_common::pq_sig::verify(&res.pq_pk, &payload, &si.pq_signature))
